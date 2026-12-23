@@ -393,6 +393,7 @@ struct Engine {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
+    uint8_t *scale_codes[74][2]{};
     Nvfp4 dense[72][16];
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
@@ -498,6 +499,13 @@ struct Engine {
             vocab = ::low::pack(weight(top[3]), reinterpret_cast<uint8_t *>(quantized + used),
                                 VOCAB, D);
         used += ::low::bytes(VOCAB, D);
+        for (int i = 0; i < 74; i++)
+            for (int j = 0; j < 2 && layer[i].kind == 'E'; j++) {
+                used = (used + 127) & ~size_t(127);
+                scale_codes[i][j] =
+                    quantized ? reinterpret_cast<uint8_t *>(quantized + used) : nullptr;
+                used += 512 * scale_code_stride(j ? 4096 : 768);
+            }
         return used;
     }
 
@@ -671,6 +679,7 @@ struct Engine {
     // Keep the original launch grids for each so the reference is unchanged.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft) {
+        const auto *codes = scale_codes[reinterpret_cast<const Layer *>(w - 1) - layer];
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         if (native_expert) {
@@ -679,13 +688,13 @@ struct Engine {
             if (batch >= 2 && !draft) {
                 up.x /= 2;
                 expert_mv<false, true, 2><<<up, 256, 0, side.at>>>(
-                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768, codes[0]);
             } else {
                 expert_mv<false, true><<<up, 256, 0, side.at>>>(
-                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768, codes[0]);
             }
             expert_mv<true, true><<<down, 256, 0, side.at>>>(
-                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
+                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096, codes[1]);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -1434,6 +1443,11 @@ extern "C" const char *nc_prepare(Engine *e) {
         }
     }
     e->layout();
+    for (int i = 0; i < 74; i++)
+        for (int j = 0; j < 2 && e->layer[i].kind == 'E'; j++)
+            if (auto *error = pack_scale_plane(e->base + e->layer[i].w[16 + 2 * j],
+                                               e->scale_codes[i][j], 512, j ? 4096 : 768))
+                return error;
     e->dense_layout();
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());

@@ -838,6 +838,108 @@ template <int Cols> __global__ void pack_experts(uint8_t *w, uint8_t *scales) {
         memcpy(__builtin_assume_aligned(scales + 4 * t, 4), &factors[(t % 8) * stripes + t / 8], 4);
 }
 
+// Packed copy of the UE8M0 scales of the native experts, one byte of base per
+// row and a 2-bit offset per 32 weights. Row byte = base + offset. A row whose
+// scales span more than 3 has base 255 (UE8M0 NaN, rejected as a scale at
+// load) and is read from the original plane. Offsets are grouped by the lane
+// group g = lane / 4 that reads them: block b = 8n + g.
+//
+// W1 (768 columns, 4096 rows): per expert, rows * 8 bytes. A row is one
+// little-endian u64: base in bits 0..7, block b at bit 8 + 6g + 2n.
+// W2 (4096 columns, 768 rows): per expert, rows * 32 bytes, then rows base
+// bytes. A row is 8 words; block b is at bit 2n of word g.
+constexpr __host__ __device__ int scale_code_rows(int cols) { return cols == 768 ? 4096 : 768; }
+constexpr __host__ __device__ size_t scale_code_stride(int cols) {
+    return size_t(scale_code_rows(cols)) * (cols == 768 ? 8 : 33);
+}
+constexpr __host__ __device__ int scale_code_bit(int cols, int block) {
+    return cols == 768 ? 8 + 6 * (block % 8) + 2 * (block / 8) : 32 * (block % 8) + 2 * (block / 8);
+}
+
+// One warp per row, after pack_experts. Grid: experts * rows / 8 blocks of 256
+// threads. Sets *invalid if any scale byte is 255.
+template <int Cols>
+__global__ void pack_scale_codes(const uint8_t *scales, uint8_t *codes, int *invalid) {
+    static_assert(Cols == 768 || Cols == 4096);
+    constexpr int stripes = Cols / 128, rows = scale_code_rows(Cols);
+    int lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
+    int expert = row / rows, r = row % rows;
+    // Lane l owns stripe l: the four scales of blocks 4l..4l+3.
+    uint8_t s[4] = {};
+    unsigned lo = 255, hi = 0;
+    if (lane < stripes) {
+        memcpy(s,
+               __builtin_assume_aligned(
+                   scales + size_t(row & ~7) * (Cols / 32) + lane * 32 + (row & 7) * 4, 4),
+               4);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            lo = min(lo, unsigned(s[j]));
+            hi = max(hi, unsigned(s[j]));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        lo = min(lo, __shfl_xor_sync(0xffffffff, lo, d));
+        hi = max(hi, __shfl_xor_sync(0xffffffff, hi, d));
+    }
+    bool far = hi - lo > 3;
+    unsigned base = far ? 255 : lo;
+    if (!lane && hi == 255)
+        atomicExch(invalid, 1);
+    // Each word of the record is the OR of the lanes' disjoint bit fields.
+    constexpr int words = Cols == 768 ? 2 : 8;
+#pragma unroll
+    for (int w = 0; w < words; w++) {
+        unsigned bits = 0;
+        if (lane < stripes && !far) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int at = scale_code_bit(Cols, 4 * lane + j) - 32 * w;
+                if (at >= 0 && at < 32)
+                    bits |= (s[j] - base) << at;
+            }
+        }
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            bits |= __shfl_xor_sync(0xffffffff, bits, d);
+        if (!lane) {
+            if (Cols == 768 && !w)
+                bits |= base;
+            uint8_t *out = codes + expert * scale_code_stride(Cols) + size_t(r) * (words * 4);
+            memcpy(__builtin_assume_aligned(out + 4 * w, 4), &bits, 4);
+        }
+    }
+    if (Cols == 4096 && !lane)
+        codes[expert * scale_code_stride(Cols) + rows * 32 + r] = base;
+}
+
+// Fill experts * scale_code_stride(cols) bytes at codes (8-byte aligned) from
+// the scales of W1 (cols 768) or W2 (cols 4096). Waits for completion.
+inline const char *pack_scale_plane(const uint8_t *scales, uint8_t *codes, int experts, int cols,
+                                    cudaStream_t stream = cudaStreamPerThread) {
+    int *flag = nullptr, invalid = 0;
+    cudaError_t rc = cudaMalloc(&flag, sizeof(int));
+    if (!rc)
+        rc = cudaMemsetAsync(flag, 0, sizeof(int), stream);
+    if (!rc) {
+        dim3 grid(experts * (scale_code_rows(cols) / 8));
+        if (cols == 768)
+            pack_scale_codes<768><<<grid, 256, 0, stream>>>(scales, codes, flag);
+        else
+            pack_scale_codes<4096><<<grid, 256, 0, stream>>>(scales, codes, flag);
+        rc = cudaGetLastError();
+    }
+    if (!rc)
+        rc = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (!rc)
+        rc = cudaStreamSynchronize(stream);
+    cudaFree(flag);
+    if (rc)
+        return cudaGetErrorString(rc);
+    return invalid ? "expert scale byte 255 (UE8M0 NaN)" : nullptr;
+}
+
 // All E2M1 values, including signed zeros, are exactly representable in half.
 __device__ inline float2 native_pair(uint8_t pair) {
     __half2 h = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
@@ -845,16 +947,75 @@ __device__ inline float2 native_pair(uint8_t pair) {
 }
 template <bool Routed> __device__ inline float activation(float x);
 
+// One lane's dot product of a weight word (8 E2M1 values) with its activations.
+template <bool Native>
+__device__ __forceinline__ float expert_dot(uint32_t bits, const float (&act)[8]) {
+    float dot = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        uint8_t byte = bits >> (8 * j);
+        float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
+        dot = fmaf(f.x, act[2 * j], dot);
+        dot = fmaf(f.y, act[2 * j + 1], dot);
+    }
+    return dot;
+}
+
+// The accumulation loop with packed scales: a scale byte is base + the next
+// 2-bit offset in code, or the original byte on a far row (base 255). A body of
+// Unroll chunks forms its dot products before the scales, so that its weight
+// and activation loads do not wait for base and code. The fmaf order is that of
+// the loop on the original plane.
+template <int Rows, int Chunks, int Unroll>
+__device__ __forceinline__ void expert_dots_packed(const uint32_t *p, const uint8_t *scales,
+                                                   const float *x, int lane,
+                                                   const unsigned (&base)[Rows],
+                                                   unsigned (&code)[Rows], float (&acc)[Rows]) {
+#pragma unroll 1
+    for (int m = 0; m < Chunks; m += Unroll) {
+        float dots[Unroll][Rows];
+#pragma unroll
+        for (int n = 0; n < Unroll; n++) {
+            if (m + n >= Chunks)
+                break;
+            int i = lane + 32 * (m + n);
+            alignas(16) float act[8];
+            memcpy(act, __builtin_assume_aligned(x + i * 8, 16), sizeof(act));
+#pragma unroll
+            for (int k = 0; k < Rows; k++)
+                dots[n][k] = expert_dot<true>(
+                    p[(i / 16) * 128 + k * 16 + (lane % 4) * 4 + (lane / 4 % 4)], act);
+        }
+#pragma unroll
+        for (int n = 0; n < Unroll; n++) {
+            if (m + n >= Chunks)
+                break;
+#pragma unroll
+            for (int k = 0; k < Rows; k++) {
+                unsigned e = base[k] + (code[k] & 3);
+                code[k] >>= 2;
+                if (__builtin_expect(base[k] == 255, 0))
+                    e = scales[((lane + 32 * (m + n)) / 16) * 32 + k * 4 + lane / 4 % 4];
+                acc[k] = fmaf(dots[n][k], ue8m0(e), acc[k]);
+            }
+        }
+    }
+}
+
 // The expert id selects a matrix on device. No expansion of the 512 banks
 // to BF16 and no host/device round trip for routing.
 //
 // A warp computes Rows neighbouring rows of a panel from one set of activation
 // loads. Each lane keeps the same words and columns of every row, so each row's
 // partial sums and warp_sum tree are those of the one-row kernel.
+//
+// codes is the matrix's pack_scale_codes plane (Native only); nullptr reads the
+// original scales.
 template <bool Second, bool Native = false, int Rows = 1>
 __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *x,
-                          const Route *route, float *y, int rows, int cols) {
-    static_assert(Rows == 1 || Rows == 2 || Rows == 4);
+                          const Route *route, float *y, int rows, int cols,
+                          const uint8_t *codes = nullptr) {
+    static_assert(Rows == 1 || (Rows == 2 && Native && !Second));
     if constexpr (Native) {
         rows = Second ? 768 : 4096;
         cols = Second ? 4096 : 768;
@@ -862,33 +1023,46 @@ __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *
     int slot = blockIdx.y,
         r = ((blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32) * Rows,
         lane = threadIdx.x & 31;
-    int row = route[slot / 10].id[slot % 10] * rows + r;
+    int id = route[slot / 10].id[slot % 10], row = id * rows + r;
     const uint32_t *p =
         reinterpret_cast<const uint32_t *>(w) + size_t(row & ~7) * (cols / 8) + (row & 7) * 16;
     scales += (row & ~7) * (cols / 32) + (row & 7) * 4;
     x += (Second ? slot : slot / 10) * cols;
     float acc[Rows] = {};
-#pragma unroll 3
-    for (int i = lane; i < cols / 8; i += 32) {
-        int stripe = (i / 16) * 128;
-        // Two vector loads per lane rather than eight strided scalar loads.
-        // Both the 768 and 4096 element activation rows are 16-byte aligned.
-        alignas(16) float act[8];
-        memcpy(act, __builtin_assume_aligned(x + i * 8, 16), sizeof(act));
+    if (Native && codes) {
+        unsigned base[Rows], code[Rows];
+        int g = lane / 4;
 #pragma unroll
         for (int k = 0; k < Rows; k++) {
-            // The panel holds 16 words, or 4 scale bytes, of each row in turn.
-            uint32_t bits = p[stripe + k * 16 + (lane % 4) * 4 + (lane / 4 % 4)];
-            float coeff = ue8m0(scales[stripe / 4 + k * 4 + lane / 4 % 4]);
-            float dot = 0;
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-                uint8_t byte = bits >> (8 * j);
-                float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
-                dot = fmaf(f.x, act[2 * j], dot);
-                dot = fmaf(f.y, act[2 * j + 1], dot);
+            if constexpr (Second) {
+                const uint8_t *plane = codes + id * scale_code_stride(4096);
+                memcpy(&code[k], __builtin_assume_aligned(plane + (r + k) * 32 + g * 4, 4), 4);
+                base[k] = plane[768 * 32 + r + k];
+            } else {
+                unsigned long long record;
+                memcpy(&record, __builtin_assume_aligned(codes + size_t(row + k) * 8, 8), 8);
+                base[k] = record & 255;
+                code[k] = record >> scale_code_bit(768, g);
             }
-            acc[k] = fmaf(dot, coeff, acc[k]);
+        }
+        // W2 in bodies of 3 needs 44 registers.
+        expert_dots_packed<Rows, Second ? 16 : 3, Second ? 2 : 3>(p, scales, x, lane, base, code,
+                                                                  acc);
+    } else {
+#pragma unroll 3
+        for (int i = lane; i < cols / 8; i += 32) {
+            int stripe = (i / 16) * 128;
+            // Two vector loads per lane rather than eight strided scalar loads.
+            // Both the 768 and 4096 element activation rows are 16-byte aligned.
+            alignas(16) float act[8];
+            memcpy(act, __builtin_assume_aligned(x + i * 8, 16), sizeof(act));
+#pragma unroll
+            for (int k = 0; k < Rows; k++) {
+                // The panel holds 16 words, or 4 scale bytes, of each row in turn.
+                uint32_t bits = p[stripe + k * 16 + (lane % 4) * 4 + (lane / 4 % 4)];
+                float coeff = ue8m0(scales[stripe / 4 + k * 4 + lane / 4 % 4]);
+                acc[k] = fmaf(expert_dot<Native>(bits, act), coeff, acc[k]);
+            }
         }
     }
 #pragma unroll
