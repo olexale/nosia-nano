@@ -156,6 +156,7 @@ inline bool bulk_streamer(const void *f, std::integer_sequence<int, B...>) {
     const void *bulk[] = {reinterpret_cast<const void *>(&expert_mv<false, false>),
                           reinterpret_cast<const void *>(&expert_mv<true, false>),
                           reinterpret_cast<const void *>(&expert_mv<false, true>),
+                          reinterpret_cast<const void *>(&expert_mv<false, true, 2>),
                           reinterpret_cast<const void *>(&expert_mv<true, true>),
                           reinterpret_cast<const void *>(
                               &mixer_decode::project<(B < SLOTS ? B + 1 : DECODE_ROWS)>)...};

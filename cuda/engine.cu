@@ -674,8 +674,16 @@ struct Engine {
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         if (native_expert) {
-            expert_mv<false, true><<<up, 256, 0, side.at>>>(
-                base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            // Two rows per warp measured faster only for W1 on batches that share experts;
+            // W2, the draft and single token rows keep one.
+            if (batch >= 2 && !draft) {
+                up.x /= 2;
+                expert_mv<false, true, 2><<<up, 256, 0, side.at>>>(
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            } else {
+                expert_mv<false, true><<<up, 256, 0, side.at>>>(
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            }
             expert_mv<true, true><<<down, 256, 0, side.at>>>(
                 base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
         } else {

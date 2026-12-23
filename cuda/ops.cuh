@@ -847,44 +847,57 @@ template <bool Routed> __device__ inline float activation(float x);
 
 // The expert id selects a matrix on device. No expansion of the 512 banks
 // to BF16 and no host/device round trip for routing.
-template <bool Second, bool Native = false>
+//
+// A warp computes Rows neighbouring rows of a panel from one set of activation
+// loads. Each lane keeps the same words and columns of every row, so each row's
+// partial sums and warp_sum tree are those of the one-row kernel.
+template <bool Second, bool Native = false, int Rows = 1>
 __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *x,
                           const Route *route, float *y, int rows, int cols) {
+    static_assert(Rows == 1 || Rows == 2 || Rows == 4);
     if constexpr (Native) {
         rows = Second ? 768 : 4096;
         cols = Second ? 4096 : 768;
     }
-    int slot = blockIdx.y, r = (blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32,
+    int slot = blockIdx.y,
+        r = ((blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32) * Rows,
         lane = threadIdx.x & 31;
     int row = route[slot / 10].id[slot % 10] * rows + r;
     const uint32_t *p =
         reinterpret_cast<const uint32_t *>(w) + size_t(row & ~7) * (cols / 8) + (row & 7) * 16;
     scales += (row & ~7) * (cols / 32) + (row & 7) * 4;
     x += (Second ? slot : slot / 10) * cols;
-    float acc = 0;
+    float acc[Rows] = {};
 #pragma unroll 3
     for (int i = lane; i < cols / 8; i += 32) {
         int stripe = (i / 16) * 128;
-        uint32_t bits = p[stripe + (lane % 4) * 4 + (lane / 4 % 4)];
-        float coeff = ue8m0(scales[stripe / 4 + lane / 4 % 4]);
         // Two vector loads per lane rather than eight strided scalar loads.
         // Both the 768 and 4096 element activation rows are 16-byte aligned.
         alignas(16) float act[8];
         memcpy(act, __builtin_assume_aligned(x + i * 8, 16), sizeof(act));
-        float dot = 0;
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            uint8_t byte = bits >> (8 * j);
-            float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
-            dot = fmaf(f.x, act[2 * j], dot);
-            dot = fmaf(f.y, act[2 * j + 1], dot);
+        for (int k = 0; k < Rows; k++) {
+            // The panel holds 16 words, or 4 scale bytes, of each row in turn.
+            uint32_t bits = p[stripe + k * 16 + (lane % 4) * 4 + (lane / 4 % 4)];
+            float coeff = ue8m0(scales[stripe / 4 + k * 4 + lane / 4 % 4]);
+            float dot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                uint8_t byte = bits >> (8 * j);
+                float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
+                dot = fmaf(f.x, act[2 * j], dot);
+                dot = fmaf(f.y, act[2 * j + 1], dot);
+            }
+            acc[k] = fmaf(dot, coeff, acc[k]);
         }
-        acc = fmaf(dot, coeff, acc);
     }
-    acc = warp_sum(acc);
-    if (!lane) {
-        // Preserve the projection's BF16 rounding before the routed activation.
-        y[slot * rows + r] = Native && !Second ? activation<true>(bf(acc)) : bf(acc);
+#pragma unroll
+    for (int k = 0; k < Rows; k++) {
+        float sum = warp_sum(acc[k]);
+        if (!lane) {
+            // Preserve the projection's BF16 rounding before the routed activation.
+            y[slot * rows + r + k] = Native && !Second ? activation<true>(bf(sum)) : bf(sum);
+        }
     }
 }
 
