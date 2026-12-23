@@ -393,6 +393,7 @@ struct Engine {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
+    uint8_t *bf16_planes[74][3]{}; // batched_bf16::pack of w[10], w[12], w[14]
     Nvfp4 dense[72][16];
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
@@ -498,6 +499,17 @@ struct Engine {
             vocab = ::low::pack(weight(top[3]), reinterpret_cast<uint8_t *>(quantized + used),
                                 VOCAB, D);
         used += ::low::bytes(VOCAB, D);
+        for (int i = 0; i < 74; i++)
+            for (int j = 0; j < 3 && layer[i].kind == 'E'; j++) {
+                int rows = j == 0 ? 512 : j == 1 ? 768 : D, cols = j == 2 ? 768 : D;
+                used = (used + 127) & ~size_t(127);
+                if (quantized) {
+                    bf16_planes[i][j] = reinterpret_cast<uint8_t *>(quantized + used);
+                    batched_bf16::pack(weight(layer[i].w[10 + 2 * j]), bf16_planes[i][j], rows,
+                                       cols);
+                }
+                used += batched_bf16::plane_bytes(rows, cols);
+            }
         return used;
     }
 
@@ -692,8 +704,10 @@ struct Engine {
     template <int Batch, int Capacity>
     void decode_route(const uint64_t *w, Rows<Capacity> *r, int *invalid, bool tuned) {
         if (tuned) {
+            auto *const *planes = bf16_planes[reinterpret_cast<const Layer *>(w - 1) - layer];
             batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, false>(
-                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent, side.at);
+                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent, side.at,
+                planes[0], planes[1]);
             routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1,
                             side.at);
         } else {
@@ -707,7 +721,8 @@ struct Engine {
     void decode_expand(const uint64_t *w, Rows<Capacity> *r, bool tuned) {
         if (tuned)
             batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, true>(
-                weight(w[14]), nullptr, r->latent, r->extra, nullptr, side.at);
+                weight(w[14]), nullptr, r->latent, r->extra, nullptr, side.at,
+                bf16_planes[reinterpret_cast<const Layer *>(w - 1) - layer][2]);
         else
             matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
     }
